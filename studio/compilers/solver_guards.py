@@ -719,6 +719,13 @@ def _add_model_readiness(
         missing.append(role_label if requested in ("", "auto") else f"指定主模型 {requested}")
     elif preferred_role in ("remake_edit", "remake_swap") and infer_ckpt_role(checkpoint) != preferred_role:
         missing.append(role_label)
+    if scan.get("remote"):
+        # Remote engine: text encoders, VAEs and LoRAs are pinned when `tela serve` starts and
+        # are never listed by /v1/models, so only the checkpoint itself can be verified here.
+        if missing:
+            _add_conflict(conflicts, cid="model_dependencies_missing", layer="L1", severity="error",
+                          hard=True, message="缺少或无法读取：" + "、".join(missing))
+        return
     text = str(getattr(req, "text_encoder", "") or "").strip()
     if text not in ("", "auto"):
         if not found(text, "available_text_encoders"):
@@ -781,7 +788,22 @@ def _plan_readiness(plan: dict[str, Any], task_kind: str) -> dict[str, Any]:
     tela_exe = app_attr("TELA_EXE", TELA_EXE)
     cublas_fn = app_attr("check_cublas_installed", check_cublas_installed)
     find_fn = app_attr("find_tool", find_tool)
-    if not tela_exe.is_file():
+    remote_scan: dict[str, Any] | None = None
+    try:
+        from studio.services.remote_engine import current_target as _remote_current_target
+
+        if _remote_current_target() is not None:
+            remote_scan = app_attr("scan_models_directory", scan_models_directory)(None)
+    except Exception:
+        remote_scan = None
+    if remote_scan is not None:
+        # Remote engine: the local binary and CUDA runtime are irrelevant, the server reports
+        # its own readiness through /health (surfaced by the remote model scan).
+        if remote_scan.get("remote_error"):
+            reasons.insert(0, "无法连接远程引擎")
+        elif not remote_scan.get("remote_ready") and not remote_scan.get("available_dit"):
+            reasons.insert(0, "远程引擎尚未就绪")
+    elif not tela_exe.is_file():
         reasons.insert(0, "未找到 Tela 引擎")
     elif not cublas_fn():
         reasons.insert(0, "缺少 Tela 所需的 CUDA 运行库")

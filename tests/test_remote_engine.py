@@ -74,6 +74,63 @@ class _FakeServe:
         self.video_bytes = b"\x00\x00\x00\x18ftypmp42fake-remote-video"
         self.image_bytes = b"\x89PNG\r\n\x1a\nfake-remote-image"
         self.fail = False
+        self.health_payload = {
+            "status": "ok",
+            "ok": True,
+            "ready": True,
+            "version": "0.5.25",
+            "abi_version": 5,
+            "gpu": "NVIDIA GeForce RTX 3090",
+            "vram_free_mb": 20480,
+            "vram_total_mb": 24576,
+            "vram_loaded": True,
+            "preload_codecs": True,
+            "renders": 3,
+            "jobs_queued": 0,
+            "jobs_in_progress": 0,
+            "residency": {"aux_resident": True, "aux_tier": "host", "spill_bytes": 0},
+        }
+        self.models_payload = {
+            "object": "list",
+            "data": [
+                {
+                    "id": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                    "object": "model",
+                    "family": "h3",
+                    "format": "int8",
+                    "bytes": 12_884_901_888,
+                    "upscaler": False,
+                    "capabilities": {"image": False, "video": True, "audio": True},
+                },
+                {
+                    "id": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                    "object": "model",
+                    "family": "h3",
+                    "format": "int8",
+                    "bytes": 13_421_772_800,
+                    "upscaler": False,
+                    "capabilities": {"image": False, "video": True, "audio": True},
+                },
+                {
+                    "id": "minimax_h3_image-int4.safetensors",
+                    "object": "model",
+                    "family": "h3",
+                    "format": "int4",
+                    "bytes": 6_442_450_944,
+                    "upscaler": False,
+                    "capabilities": {"image": True, "video": False, "audio": False},
+                },
+                {
+                    "id": "relayvsr_x2.safetensors",
+                    "object": "model",
+                    "family": "relayvsr",
+                    "format": "bf16",
+                    "bytes": 1_073_741_824,
+                    "upscaler": True,
+                    "capabilities": {},
+                },
+            ],
+        }
 
         fake = self
 
@@ -104,9 +161,9 @@ class _FakeServe:
                 if not self._authorised() and self.path.startswith("/v1/"):
                     return self._json(401, {"error": {"type": "authentication_error"}})
                 if self.path == "/health":
-                    return self._json(200, {"ok": True, "ready": True, "gpu": "RTX 3090"})
+                    return self._json(200, fake.health_payload)
                 if self.path == "/v1/models":
-                    return self._json(200, {"data": [{"id": "minimax_h3.safetensors"}]})
+                    return self._json(200, fake.models_payload)
                 if self.path == "/v1/videos/vid_1":
                     fake.polls += 1
                     if fake.fail:
@@ -260,7 +317,8 @@ class ClientTests(unittest.TestCase):
     def test_health_and_models(self):
         client = RemoteEngineClient(self.fake.url)
         self.assertTrue(client.health()["ok"])
-        self.assertEqual(client.models()["data"][0]["id"], "minimax_h3.safetensors")
+        self.assertEqual(client.models()["data"][0]["id"],
+                         "minimax_h3_fl2va_pruned_int8_convrot.safetensors")
 
     def test_api_key_is_sent_as_bearer(self):
         fake = _FakeServe(require_key="sekret")
@@ -446,6 +504,131 @@ class RuntimeHookTests(unittest.TestCase):
             )
         self.assertFalse(handled)
         self.assertEqual(self.fake.submitted, [])
+
+
+class RemotePreflightTests(unittest.TestCase):
+    """Slice 3: the doctor and the model scan read the far end instead of this machine."""
+
+    def setUp(self):
+        self.fake = _FakeServe()
+        self.addCleanup(self.fake.close)
+        self.env = {
+            "TELA_ENGINE_MODE": "remote",
+            "TELA_ENGINE_URL": self.fake.url,
+            "TELA_ENGINE_API_KEY": "",
+        }
+
+    def _env(self):
+        from unittest.mock import patch
+
+        return patch.dict("os.environ", self.env, clear=False)
+
+    def test_scan_models_directory_comes_from_the_remote_engine(self):
+        from studio.catalog.scanner import scan_models_directory
+
+        with self._env():
+            scan = scan_models_directory(None)
+        self.assertTrue(scan["remote"])
+        self.assertTrue(scan["remote_ready"])
+        self.assertEqual(scan["remote_error"], "")
+        ids = [d["filename"] for d in scan["available_dit"]]
+        self.assertIn("minimax_h3_fl2va_pruned_int8_convrot.safetensors", ids)
+        roles = {d["filename"]: d["role"] for d in scan["available_dit"]}
+        self.assertEqual(roles["minimax_h3_fl2va_pruned_int8_convrot.safetensors"], "fl2va")
+        self.assertEqual(roles["minimax_h3_image-int4.safetensors"], "image")
+        precs = {d["filename"]: d["precision"] for d in scan["available_dit"]}
+        self.assertEqual(precs["minimax_h3_image-int4.safetensors"], "int4")
+        self.assertEqual([u["filename"] for u in scan["available_upscalers"]], ["relayvsr_x2.safetensors"])
+        self.assertTrue(scan["ready_for_video"])
+        self.assertTrue(scan["ready_for_image"])
+        self.assertTrue(scan["ready_for_relayvsr_x2"])
+
+    def test_doctor_reads_health_instead_of_nvidia_smi(self):
+        from studio.core.hardware_doctor import run_tela_doctor
+
+        with self._env():
+            doc = run_tela_doctor("")
+        self.assertTrue(doc["remote"])
+        self.assertTrue(doc["remote_ready"])
+        self.assertEqual(doc["gpu_name"], "NVIDIA GeForce RTX 3090")
+        self.assertEqual(doc["vram_total_gb"], 24.0)
+        self.assertEqual(doc["vram_free_gb"], 20.0)
+        self.assertEqual(doc["vram_tier"], "high")
+        self.assertEqual(doc["tela_version"], "0.5.25")
+        self.assertEqual(doc["abi_version"], 5)
+        self.assertEqual(doc["remote_jobs_queued"], 0)
+        self.assertTrue(doc["remote_vram_loaded"])
+        self.assertTrue(doc["tela_exists"])
+        self.assertEqual(doc["host_os"], "remote")
+        self.assertEqual(
+            len(doc["doctor_checkpoints"]), len(self.fake.models_payload["data"])
+        )
+
+    def test_unreachable_remote_is_reported_rather_than_faked(self):
+        from unittest.mock import patch
+
+        from studio.catalog.scanner import scan_models_directory
+        from studio.services.remote_engine import RemoteEngineError, RemoteEngineClient
+
+        dead = "http://127.0.0.1:9"
+        with patch.dict("os.environ", {**self.env, "TELA_ENGINE_URL": dead}, clear=False):
+            scan = scan_models_directory(None)
+        self.assertTrue(scan["remote"])
+        self.assertTrue(scan["remote_error"])
+        self.assertEqual(scan["available_dit"], [])
+        self.assertFalse(scan["ready_for_video"])
+        with self.assertRaises(RemoteEngineError):
+            RemoteEngineClient(dead, timeout=2.0).health()
+
+    def test_readiness_skips_server_side_models_only_in_remote_mode(self):
+        from types import SimpleNamespace
+
+        from studio.compilers.solver_guards import _add_model_readiness
+        from studio.services.remote_engine import build_remote_scan
+
+        req = SimpleNamespace(
+            checkpoint="auto", text_encoder="auto", lora="", lora2="", extra_loras=[], image_vae="auto"
+        )
+        remote_scan = build_remote_scan(self.fake.models_payload, self.fake.health_payload, base_url=self.fake.url)
+        conflicts: list[dict] = []
+        _add_model_readiness(
+            conflicts, remote_scan, req, "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "fl2va", ""
+        )
+        self.assertEqual(conflicts, [])
+
+        # a remote scan that does not list the checkpoint still blocks
+        conflicts2: list[dict] = []
+        _add_model_readiness(conflicts2, remote_scan, req, "missing.safetensors", "fl2va", "")
+        self.assertEqual([c["id"] for c in conflicts2], ["model_dependencies_missing"])
+
+        # the same emptiness locally still complains about the text encoder and VAEs
+        local_scan = build_remote_scan(self.fake.models_payload, self.fake.health_payload, base_url="")
+        local_scan.pop("remote")
+        conflicts3: list[dict] = []
+        _add_model_readiness(
+            conflicts3, local_scan, req, "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "fl2va", ""
+        )
+        self.assertEqual([c["id"] for c in conflicts3], ["model_dependencies_missing"])
+        self.assertIn("Qwen3-VL", conflicts3[0]["message"])
+
+    def test_compilers_scan_even_without_a_local_models_dir(self):
+        from unittest.mock import patch
+
+        from studio.compilers.pipelines import _remote_scan_needed
+
+        with patch.dict("os.environ", {"TELA_ENGINE_MODE": "remote", "TELA_ENGINE_URL": self.fake.url}, clear=False):
+            self.assertTrue(_remote_scan_needed())
+        with patch.dict("os.environ", {"TELA_ENGINE_MODE": "local"}, clear=False):
+            self.assertFalse(_remote_scan_needed())
+
+    def test_local_mode_is_untouched(self):
+        from unittest.mock import patch
+
+        from studio.catalog.scanner import scan_models_directory
+
+        with patch.dict("os.environ", {"TELA_ENGINE_MODE": "local"}, clear=False):
+            scan = scan_models_directory(None)
+        self.assertNotIn("remote", scan)
 
 
 if __name__ == "__main__":

@@ -64,15 +64,31 @@ Remote mode: server-pinned settings ignored for this job: quant=dit=int8, cuda-g
 - commands with no remote equivalent (`tela doctor`, `tela quantize`, `tela refmod`) fall
   back to the local binary rather than failing
 
+## Pre-flight (slice 3)
+
+With `engine_mode = remote` the readiness path stops looking at this machine:
+
+- `core/hardware_doctor.py::run_tela_doctor` short-circuits to `probe_remote_doctor`, which
+  builds the usual document from `GET /health` (GPU name, free/total VRAM, version, abi,
+  `ready`, `vram_loaded`, queue depth, residency) and `GET /v1/models`. No `nvidia-smi`, no
+  local `tela doctor`. The result carries `remote`, `remote_url`, `remote_ready`,
+  `remote_status`, `remote_jobs_queued`, `remote_jobs_in_progress`, `remote_residency`.
+- `catalog/scanner.py::scan_models_directory` short-circuits to `scan_remote_models`, which
+  maps `GET /v1/models` into `available_dit` / `available_upscalers` (role and precision
+  inferred from the id and the reported format) and sets `remote`, `remote_url`,
+  `remote_ready`, `remote_error`. Both hooks cache for 6 s.
+- Only checkpoints and upscalers are listed by the engine: LoRAs, text encoders, VAEs,
+  latent upscalers and refmods are pinned when `tela serve` starts. So the readiness checks
+  in `compilers/solver_guards.py` skip those collections when `scan["remote"]` is set, and
+  `_plan_readiness` replaces the local "engine not found / CUDA missing" reasons with
+  "cannot reach the remote engine" or "remote engine not ready yet".
+
 ## Not covered yet
 
-- Pre-flight still inspects the local machine: `core/hardware_doctor.py` shells out to
-  `nvidia-smi` and probes model files on disk, and `services/model_env_ops.py` downloads
-  weights. In remote mode those need to read `GET /health` and `GET /v1/models` from the
-  server instead.
 - Media must reach the server somehow: `--allow-local-paths` with a shared mount,
   multipart upload, or `data:` URIs. Nothing uploads for you yet, and the server's body cap
   defaults to 256 MiB.
 - `--from` (resume from latent/json/mp4) and the live preview frames (`/v1/videos/{id}/preview`)
   are not wired up; progress is polled, not streamed over SSE.
 - Server-pinned controls are dropped and logged, not yet shown read-only in the UI.
+- The model manager / download flows still assume local weights.

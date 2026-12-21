@@ -7048,5 +7048,7 @@
   "标准采样": "Standard Sampling",
   "闪电": "Lightning",
   "无效的引擎模式": "Invalid engine mode (engine_mode)",
-  "远程引擎模式需要填写引擎地址": "Remote engine mode needs the engine address (engine_url)"
+  "远程引擎模式需要填写引擎地址": "Remote engine mode needs the engine address (engine_url)",
+  "无法连接远程引擎": "Cannot reach the remote engine",
+  "远程引擎尚未就绪": "The remote engine is not ready yet"
 }

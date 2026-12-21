@@ -58,28 +58,19 @@ def fmt_elapsed(sec: float) -> str:
 def _remote_engine_target() -> tuple[str, str, float] | None:
     """``(base_url, api_key, timeout)`` when Studio is set to drive a remote engine.
 
-    Reads the stored settings (``engine_mode`` / ``engine_url`` / ``engine_api_key``), with
-    ``TELA_ENGINE_MODE`` / ``TELA_ENGINE_URL`` / ``TELA_ENGINE_API_KEY`` taking precedence so
-    a container can be pointed at the GPU host without touching the config file.
+    Resolved by ``studio.services.remote_engine.current_target``: stored settings
+    (``engine_mode`` / ``engine_url`` / ``engine_api_key``) with ``TELA_ENGINE_MODE`` /
+    ``TELA_ENGINE_URL`` / ``TELA_ENGINE_API_KEY`` taking precedence, so a container can be
+    pointed at the GPU host without touching the config file.
     """
-    override = app_attr("remote_engine_target", None)
-    if override is not None:
-        return override()
     try:
-        from studio.services.remote_engine import remote_target
+        from studio.services.remote_engine import current_target
     except ImportError:
         return None
-    load_cfg = app_attr("load_config", None)
-    if load_cfg is None:
-        try:
-            from studio.core.config_store import load_config as load_cfg
-        except ImportError:
-            return None
     try:
-        cfg = load_cfg()
+        return current_target()
     except Exception:
         return None
-    return remote_target(cfg if isinstance(cfg, dict) else {})
 
 
 class TelaHudParser:

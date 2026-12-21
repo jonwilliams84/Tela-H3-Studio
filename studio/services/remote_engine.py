@@ -525,6 +525,284 @@ def remote_target(cfg: dict[str, Any] | None = None) -> tuple[str, str, float] |
     return url.rstrip("/"), key, max(0.0, timeout)
 
 
+def current_target() -> tuple[str, str, float] | None:
+    """``remote_target`` resolved from Studio's live config (and env overrides).
+
+    Used by the hardware doctor, the model scanner and ``TaskManager.run_cmd`` so they all
+    agree on whether the engine is local or remote.
+    """
+    try:
+        from studio.core.context import app_attr
+    except ImportError:
+        app_attr = None  # type: ignore[assignment]
+    if app_attr is not None:
+        override = app_attr("remote_engine_target", None)
+        if override is not None:
+            return override()
+        load_cfg = app_attr("load_config", None)
+    else:
+        load_cfg = None
+    if load_cfg is None:
+        try:
+            from studio.core.config_store import load_config as load_cfg
+        except ImportError:
+            load_cfg = None
+    if load_cfg is None:
+        return None
+    try:
+        cfg = load_cfg()
+    except Exception:
+        return None
+    return remote_target(cfg if isinstance(cfg, dict) else {})
+
+
+_ROLE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("viggle", "remake"), "remake_swap"),
+    (("ref2va", "singularity", "omniref", "fasth3"), "ref2va"),
+    (("fl2va",), "fl2va"),
+    (("image",), "image"),
+)
+
+_PRECISION_TOKENS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("nvfp4", "fp4"), "nvfp4"),
+    (("w4a8", "w4a4", "int4"), "int4"),
+    (("int8", "w8"), "int8"),
+    (("bf16", "fp16", "f16"), "bf16"),
+)
+
+
+def infer_remote_role(model_id: str) -> str:
+    """Same role heuristics Studio's local scanner applies to checkpoint filenames."""
+    low = model_id.lower()
+    for needles, role in _ROLE_HINTS:
+        if any(n in low for n in needles):
+            if role == "remake_swap" and "edit" in low:
+                return "remake_edit"
+            return role
+    return "general"
+
+
+def infer_remote_precision(model_id: str, fmt: str = "") -> str:
+    low = f"{model_id} {fmt}".lower()
+    for needles, prec in _PRECISION_TOKENS:
+        if any(n in low for n in needles):
+            return prec
+    return "int8"
+
+
+def build_remote_scan(
+    models_payload: dict[str, Any] | None,
+    health: dict[str, Any] | None = None,
+    *,
+    base_url: str = "",
+    error: str = "",
+) -> dict[str, Any]:
+    """A ``scan_models_directory``-shaped result built from ``GET /v1/models``.
+
+    The remote engine only reports checkpoints (``diffusion_models`` / ``upscale_models``);
+    LoRAs, text encoders, VAEs and refmods are server-side startup choices it never lists.
+    Those collections are left empty and ``remote`` is set so the readiness checks know not
+    to report them as missing.
+    """
+    result: dict[str, Any] = {
+        "models_dir": "",
+        "exists": bool(models_payload),
+        "search_roots": [],
+        "catalog": [],
+        "available_dit": [],
+        "incompatible_dit": [],
+        "available_loras": [],
+        "available_dwd_adapters": [],
+        "available_text_encoders": [],
+        "available_image_vaes": [],
+        "available_upscalers": [],
+        "available_upscaler_vaes": [],
+        "available_latent_upscalers": [],
+        "available_controlnets": [],
+        "available_dials": [],
+        "available_refmods": [],
+        "core_ready": False,
+        "ready_for_image": False,
+        "ready_for_video": False,
+        "ready_for_swap": False,
+        "ready_for_relayvsr": False,
+        "ready_for_relayvsr_x2": False,
+        "ready_for_relayvsr_x4": False,
+        "ready_for_seedvr2_3b": False,
+        "ready_for_seedvr2_7b": False,
+        "ready_for_upscale": False,
+        "ready_for_latent_upscaler": False,
+        "ready_for_controlnet": False,
+        "has_h3_image_dit": False,
+        "has_viggle_remake_swap": False,
+        "has_viggle_remake_edit": False,
+        "has_preview_taeh3": False,
+        "preview_taeh3_path": "",
+        "preview_taeh3_from_fallback": False,
+        # remote markers
+        "remote": True,
+        "remote_url": base_url,
+        "remote_error": error,
+        "remote_ready": bool((health or {}).get("ready")),
+    }
+    for item in (models_payload or {}).get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if not model_id:
+            continue
+        size_gb = round(float(item.get("bytes") or 0) / (1024**3), 2)
+        if item.get("upscaler"):
+            family = str(item.get("family") or "").lower()
+            result["available_upscalers"].append({
+                "filename": model_id,
+                "abs_path": model_id,
+                "size_gb": size_gb,
+                "family": family,
+                "variant": str(item.get("variant") or ""),
+                "scale_factor": int(item.get("scale_factor") or 2),
+                "precision": infer_remote_precision(model_id, str(item.get("format") or "")),
+                "supports_bf16_optout": False,
+                "compatible": True,
+                "reason": "",
+                "from_fallback": False,
+                "source_root": base_url,
+                "folder": "upscale_models",
+                "remote": True,
+            })
+            continue
+        result["available_dit"].append({
+            "filename": model_id,
+            "abs_path": model_id,
+            "size_gb": size_gb,
+            "role": infer_remote_role(model_id),
+            "precision": infer_remote_precision(model_id, str(item.get("format") or "")),
+            "compatible": True,
+            "is_unpruned": True,
+            "reason": "",
+            "from_fallback": False,
+            "folder": "diffusion_models",
+            "source_root": base_url,
+            "remote": True,
+        })
+
+    prec_order = {"int4": 0, "int8": 1, "bf16": 2, "nvfp4": 9}
+    role_order = {"ref2va": 0, "fl2va": 1, "remake_swap": 2, "remake_edit": 3, "general": 4, "image": 5}
+    result["available_dit"].sort(
+        key=lambda d: (role_order.get(d["role"], 9), prec_order.get(d["precision"], 9), d["filename"].lower())
+    )
+    has_dit = bool(result["available_dit"])
+    has_ref2va = any(d["role"] in ("ref2va", "general", "remake_swap", "remake_edit") for d in result["available_dit"])
+    result["has_h3_image_dit"] = any(d["role"] == "image" for d in result["available_dit"])
+    result["has_viggle_remake_swap"] = any(d["role"] == "remake_swap" for d in result["available_dit"])
+    result["has_viggle_remake_edit"] = any(d["role"] == "remake_edit" for d in result["available_dit"])
+    # The engine validates its own text encoder / VAEs at startup, so `ready` covers core.
+    core_ready = bool((health or {}).get("ready")) or bool(result["available_dit"])
+    result["core_ready"] = core_ready
+    result["ready_for_video"] = core_ready and has_dit
+    result["ready_for_image"] = core_ready and has_dit
+    result["ready_for_swap"] = core_ready and has_ref2va
+    result["ready_for_upscale"] = bool(result["available_upscalers"])
+    result["ready_for_relayvsr"] = any(u["family"] == "relayvsr" for u in result["available_upscalers"])
+    result["ready_for_relayvsr_x2"] = any(
+        u["family"] == "relayvsr" and int(u.get("scale_factor") or 2) == 2 for u in result["available_upscalers"]
+    )
+    result["ready_for_relayvsr_x4"] = any(
+        u["family"] == "relayvsr" and int(u.get("scale_factor") or 2) == 4 for u in result["available_upscalers"]
+    )
+    result["ready_for_seedvr2_3b"] = any(u["family"] == "seedvr2" and u["variant"] == "3b" for u in result["available_upscalers"])
+    result["ready_for_seedvr2_7b"] = any(u["family"] == "seedvr2" and u["variant"] == "7b" for u in result["available_upscalers"])
+    return result
+
+
+def build_remote_doctor(
+    health: dict[str, Any],
+    models_payload: dict[str, Any] | None = None,
+    *,
+    base_url: str = "",
+    device: int = 0,
+    models_dir: str = "",
+    host_mem: dict[str, Any] | None = None,
+    caps: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """A ``run_tela_doctor``-shaped document describing the far end from ``GET /health``."""
+    mem = host_mem or {}
+    vram_total_mb = float(health.get("vram_total_mb") or 0)
+    vram_free_mb = float(health.get("vram_free_mb") or 0)
+    vram_total_gb = round(vram_total_mb / 1024.0, 1)
+    vram_free_gb = round(vram_free_mb / 1024.0, 1)
+    version = str(health.get("version") or "")
+    checkpoints = [
+        {k: item.get(k) for k in ("id", "family", "format", "bytes", "upscaler", "capabilities")}
+        for item in ((models_payload or {}).get("data") or [])
+        if isinstance(item, dict)
+    ]
+    if vram_total_gb >= 20.0:
+        tier = "high"
+    elif vram_total_gb >= 11.5:
+        tier = "mid"
+    elif vram_total_gb > 0:
+        tier = "low"
+    else:
+        tier = "mid"
+    return {
+        "tela_exists": True,
+        "tela_version": version,
+        "tela_caps": dict(caps or {}),
+        "abi_version": int(health.get("abi_version") or 0),
+        "cuda_toolkit": "",
+        "cuda_architectures": "",
+        "l2_hints": False,
+        "codec_gazer": None,
+        "models_roots": [base_url] if base_url else [],
+        "models_write_dir": models_dir,
+        "doctor_checkpoints": checkpoints,
+        "gpu_device": device,
+        "gpu_count": 1,
+        "cuda_visible_devices": "",
+        "gpu_name": str(health.get("gpu") or "remote engine"),
+        "gpu_cc": 0,
+        "gpu_support": "remote",
+        "gpu_unified": False,
+        "cc_supported": True,
+        "kernel_image_ok": True,
+        "kernel_image_error": "",
+        "is_blackwell": False,
+        "recommended_precision": "int8",
+        "vram_total_gb": vram_total_gb,
+        "vram_free_gb": vram_free_gb,
+        "cuda_driver_version": 0,
+        "cuda_runtime_version": 0,
+        "max_resident_blocks": {},
+        "ram_total_gb": float(mem.get("ram_total_gb") or 0.0),
+        "ram_avail_gb": float(mem.get("ram_avail_gb") or 0.0),
+        "commit_total_gb": float(mem.get("commit_total_gb") or 0.0),
+        "commit_avail_gb": float(mem.get("commit_avail_gb") or 0.0),
+        "pagefile_gb": float(mem.get("pagefile_gb") or 0.0),
+        "host_os": "remote",
+        "host_pin_free_gb": 0.0,
+        "host_allow_pin": False,
+        "host_ram_budget_gb": 0.0,
+        "host_env_overrides": {},
+        "presets": [],
+        "spill_dir": "",
+        "spill_writable": True,
+        "spill_free_gb": 0.0,
+        "cache_subdirs": [],
+        "vram_tier": tier,
+        "raw_output": json.dumps(health, ensure_ascii=False)[:4000],
+        # remote markers
+        "remote": True,
+        "remote_url": base_url,
+        "remote_status": str(health.get("status") or ""),
+        "remote_ready": bool(health.get("ready")),
+        "remote_vram_loaded": bool(health.get("vram_loaded")),
+        "remote_jobs_queued": int(health.get("jobs_queued") or 0),
+        "remote_jobs_in_progress": int(health.get("jobs_in_progress") or 0),
+        "remote_residency": health.get("residency") or {},
+    }
+
+
 def run_remote_render(
     cmd: list[str],
     *,

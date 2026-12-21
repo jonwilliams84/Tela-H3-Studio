@@ -119,6 +119,18 @@ class _CompilerRuntimeContext:
     raw_doc_caps: dict[str, Any] | None
 
 
+def _remote_scan_needed() -> bool:
+    """True when the model scan is answered by a remote engine (no local models dir needed)."""
+    try:
+        from studio.services.remote_engine import current_target
+    except ImportError:
+        return False
+    try:
+        return current_target() is not None
+    except Exception:
+        return False
+
+
 def _build_compiler_context(
     cfg: dict[str, Any],
     doc: dict[str, Any],
@@ -2018,7 +2030,7 @@ def compile_swap_plan(
         gpu_cc=gpu_cc,
         extra_roots=extra_roots,
         tela_version=tela_ver,
-    ) if models_dir else {}
+    ) if (models_dir or _remote_scan_needed()) else {}
     swap_extra_loras = (
         []
         if is_remake
