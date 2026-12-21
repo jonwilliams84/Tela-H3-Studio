@@ -452,6 +452,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "expert_override_default": False,
     "queue_notify_desktop": False,
     "queue_notify_sound": True,
+    # Remote engine (tela serve over HTTP). See docs/REMOTE_ENGINE.md.
+    "engine_mode": "local",  # local = spawn bin/tela, remote = POST to tela serve
+    "engine_url": "",  # e.g. http://10.32.101.50:8765
+    "engine_api_key": "",
+    "engine_remote_timeout": 0,  # seconds; 0 waits indefinitely
 }
 
 

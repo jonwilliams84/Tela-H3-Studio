@@ -223,6 +223,11 @@ class SettingsReq(MigratedModel):
     expert_override_default: bool | None = None
     queue_notify_desktop: bool | None = None
     queue_notify_sound: bool | None = None
+    engine_mode: str | None = None  # local | remote
+    engine_url: str | None = None  # http://host:8765 (tela serve)
+    engine_api_key: str | None = None
+    clear_engine_key: bool = False
+    engine_remote_timeout: int | None = None  # seconds, 0 = no limit
 
 
 class UpdatePrepareReq(MigratedModel):

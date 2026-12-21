@@ -55,6 +55,33 @@ def fmt_elapsed(sec: float) -> str:
     return f"{m} 分 {s:02d} 秒"
 
 
+def _remote_engine_target() -> tuple[str, str, float] | None:
+    """``(base_url, api_key, timeout)`` when Studio is set to drive a remote engine.
+
+    Reads the stored settings (``engine_mode`` / ``engine_url`` / ``engine_api_key``), with
+    ``TELA_ENGINE_MODE`` / ``TELA_ENGINE_URL`` / ``TELA_ENGINE_API_KEY`` taking precedence so
+    a container can be pointed at the GPU host without touching the config file.
+    """
+    override = app_attr("remote_engine_target", None)
+    if override is not None:
+        return override()
+    try:
+        from studio.services.remote_engine import remote_target
+    except ImportError:
+        return None
+    load_cfg = app_attr("load_config", None)
+    if load_cfg is None:
+        try:
+            from studio.core.config_store import load_config as load_cfg
+        except ImportError:
+            return None
+    try:
+        cfg = load_cfg()
+    except Exception:
+        return None
+    return remote_target(cfg if isinstance(cfg, dict) else {})
+
+
 class TelaHudParser:
     """Stateful virtual-screen ANSI HUD parser for sfumato-ai/tela `--preview on`.
 
@@ -556,6 +583,13 @@ class TaskManager:
                 self.log(f"[ENV] {env_summary}")
 
         app_attr("inject_nvidia_cuda_paths", inject_nvidia_cuda_paths)()
+        if cmd0_name in ("tela", "tela.exe"):
+            remote_target = _remote_engine_target()
+            if remote_target is not None:
+                handled, rc = self._run_tela_remote(cmd, Path(work_cwd), remote_target)
+                if handled:
+                    self.log(f"[EXIT] 子进程退出码: {rc}")
+                    return rc
         merged_env = dict(os_mod.environ)
         if os_mod.name != "nt":
             app_attr("ensure_tela_library_path", ensure_tela_library_path)(
@@ -686,6 +720,57 @@ class TaskManager:
                     sf.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def _run_tela_remote(
+        self,
+        cmd: list[str],
+        work_cwd: Path,
+        target: tuple[str, str, float],
+    ) -> tuple[bool, int]:
+        """Run a ``tela`` command on a remote ``tela serve`` instead of the local binary.
+
+        Returns ``(handled, returncode)``. ``handled=False`` means the command has no remote
+        equivalent (``tela doctor``, ``tela quantize``, ...) and the caller should spawn the
+        local binary as usual.
+        """
+        base_url, api_key, timeout = target
+        try:
+            from studio.services.remote_engine import (
+                RemoteEngineError,
+                UnsupportedRemoteCommand,
+                run_remote_render,
+            )
+        except ImportError as exc:  # pragma: no cover - the module ships with Studio
+            self.log(f"[REMOTE] remote engine module unavailable: {exc}")
+            return False, 0
+
+        self.log(f"[REMOTE] submitting to {base_url}")
+
+        def _on_progress(status: str, percent: float, _job: dict[str, Any]) -> None:
+            label = {"queued": "queued", "in_progress": "rendering"}.get(status, status or "")
+            self.update_hud_status(f"{percent:5.1f}% {label}".strip())
+
+        try:
+            rc = run_remote_render(
+                cmd,
+                base_url=base_url,
+                api_key=api_key,
+                cwd=work_cwd,
+                log=self.log,
+                on_progress=_on_progress,
+                cancel=lambda: bool(self.cancel_flag),
+                timeout=(timeout or None),
+            )
+        except UnsupportedRemoteCommand as exc:
+            self.log(f"[REMOTE] {exc}; running the local engine instead")
+            return False, 0
+        except RemoteEngineError as exc:
+            if self.cancel_flag or str(exc) == "cancelled":
+                raise RuntimeError("任务已取消") from exc
+            self.last_error = str(exc)
+            self.log(f"[REMOTE] ✗ {exc}")
+            return True, 1
+        return True, rc
 
     def last_tela_error(self) -> str:
         """Finds the actual `tela:` error line, ignoring `[tela:perf]` timing lines."""

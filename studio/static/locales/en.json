@@ -7046,5 +7046,7 @@
   "释放显存": "free VRAM",
   "防爆显存": "prevent VRAM/RAM overflow",
   "标准采样": "Standard Sampling",
-  "闪电": "Lightning"
+  "闪电": "Lightning",
+  "无效的引擎模式": "Invalid engine mode (engine_mode)",
+  "远程引擎模式需要填写引擎地址": "Remote engine mode needs the engine address (engine_url)"
 }
