@@ -2,13 +2,13 @@
 (() => {
   'use strict';
   const storageKey = 'tela.ui.language';
-  const languages = { 'zh-CN': '简体中文', 'zh-TW': '繁體中文', en: 'English' };
+  const languages = { en: 'English' };
   const han = /[\u3400-\u9fff]+/g;
   const attributes = ['title', 'placeholder', 'aria-label', 'alt', 'label'];
   const excluded = 'script,style,[data-i18n-skip],#pCliOut,#hudPre';
   const records = new WeakMap();
   const missing = new Set();
-  let language = /^zh-(?:tw|hant)(?:-|$)/i.test(globalThis.navigator?.language || '') ? 'zh-TW' : 'zh-CN';
+  let language = 'en';  // English-only build: language is pinned, the switcher is removed.
   let dictionaries = {};
   let messagePatterns = {};
   let observer;
@@ -25,10 +25,6 @@
   function restore(value) {
     return value.replace(/\ue000\d+\ue001/g, token => protectedValues.get(token) ?? token);
   }
-  try {
-    const saved = localStorage.getItem(storageKey);
-    if (Object.prototype.hasOwnProperty.call(languages, saved)) language = saved;
-  } catch { /* Storage may be disabled; switching still works for this session. */ }
 
   function text(source) {
     if (typeof source !== 'string') return source;
@@ -96,13 +92,60 @@
       attributes: true, attributeFilter: attributes });
   }
 
+
+  const NOTES_EN = 'Release notes are published on GitHub in Chinese by the author. Use the release '
+    + 'link below to read them on the release page; the English UI changes are in the README changelog.';
+  function englishOnlyChrome() {
+    // The experimental Infinite Canvas is a separate third-party component (Douyin @筑梦空间)
+    // that ships Chinese only, so its entry point is removed in this build.
+    document.getElementById('btnOpenCanvas')?.remove();
+    // The Update dialog shows the author's release notes fetched live from GitHub, in Chinese.
+    const notes = document.getElementById('updNotesBox');
+    if (notes && /[\u3400-\u9fff]/.test(notes.textContent || '')) notes.textContent = NOTES_EN;
+  }
+
+  // Upstream marks a few elements data-i18n-skip, which leaves Chinese in their tooltips.
+  // This build still translates those attributes (never inside log panes or textareas).
+  const skipAttrSeen = new WeakMap();
+  function translateSkippedAttributes(root) {
+    if (!root || root.nodeType !== 1 && root.nodeType !== 9) return;
+    const scope = root.nodeType === 9 ? root : root;
+    const nodes = [];
+    if (scope.matches?.('[data-i18n-skip]')) nodes.push(scope);
+    scope.querySelectorAll?.('[data-i18n-skip]').forEach(el => nodes.push(el));
+    for (const el of nodes) {
+      if (el.closest('#pCliOut, #hudPre, textarea, .language-switch')) continue;
+      for (const attr of attributes) {
+        if (!el.hasAttribute(attr)) continue;
+        const raw = el.getAttribute(attr);
+        if (!raw || !/[\u3400-\u9fff]/.test(raw)) continue;
+        const rendered = text(raw);
+        if (rendered !== raw) el.setAttribute(attr, rendered);
+      }
+      // Their inner text is skipped too (e.g. the "Not uploaded" placeholder chips).
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.parentElement?.closest('script,style,textarea')) continue;
+        const raw = node.nodeValue || '';
+        if (!/[\u3400-\u9fff]/.test(raw)) continue;
+        const rendered = text(raw);
+        if (rendered !== raw) node.nodeValue = rendered;
+      }
+    }
+  }
+
   function refresh() {
     observer?.disconnect();
     visit(document.body);
+    translateSkippedAttributes(document);
     document.documentElement.lang = language;
     document.querySelectorAll('[data-language]').forEach(button => {
       button.setAttribute('aria-pressed', String(button.dataset.language === language));
     });
+    // English-only build: drop the 简体/繁體 switcher entirely.
+    document.querySelectorAll('.language-switch').forEach(node => node.remove());
+    englishOnlyChrome();
     if (observer) observe();
   }
 
@@ -135,7 +178,6 @@
     }
   })).catch(error => {
     console.error(error);
-    language = 'zh-CN';
   });
 
   window.I18n = { ready, text, protect, taskText, setLanguage, sourceText, refresh, missing,
@@ -150,7 +192,8 @@
         if (change.type === 'childList') change.addedNodes.forEach(node => roots.add(node));
         else roots.add(change.target);
       }
-      roots.forEach(visit);
+      roots.forEach(node => { visit(node); translateSkippedAttributes(node); });
+      englishOnlyChrome();
       observe();
     });
     refresh();

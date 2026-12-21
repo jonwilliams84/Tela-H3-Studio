@@ -7046,5 +7046,11 @@
   "释放显存": "free VRAM",
   "防爆显存": "prevent VRAM/RAM overflow",
   "标准采样": "Standard Sampling",
-  "闪电": "Lightning"
+  "闪电": "Lightning",
+  "之前生成的换人作品（点击任意一张放大观看）": "Previously generated swap works (click any to zoom)",
+  "之前生成的视频作品（点击任意一张放大观看）": "Previously generated video works (click any to zoom)",
+  "之前生成的生图作品（点击任意一张放大观看）": "Previously generated image works (click any to zoom)",
+  "之前生成的超分作品（点击任意一张放大观看）": "Previously generated upscale works (click any to zoom)",
+  "之前生成的作品（点击任意一张放大观看）": "Previously generated works (click any to zoom)",
+  "最近超分（点击回看 / 复用参数）": "Recent Upscales (click to review / reuse parameters)"
 }
