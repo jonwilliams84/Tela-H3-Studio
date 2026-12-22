@@ -40,6 +40,11 @@ ENGINE_MODE_REMOTE = "remote"
 
 DEFAULT_POLL_INTERVAL = 0.5
 
+#: ``/v1/images/generations`` is synchronous: the response only arrives once the still is
+#: finished, so it needs its own read timeout (a 2 MP 30-step still ran 35 s on the 3090 and
+#: blew past the client default of 30 s, failing an otherwise healthy job).
+IMAGE_REQUEST_TIMEOUT = 900.0
+
 #: Flags ``tela serve`` refuses per request (``HttpPolicy::deny``). They must be pinned when
 #: the server starts; Studio's value for them is dropped in remote mode and reported.
 DENIED_OPTIONS = frozenset({
@@ -503,6 +508,7 @@ class RemoteEngineClient:
             "/v1/images/generations",
             data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"},
+            timeout=max(float(self.timeout or 0.0), IMAGE_REQUEST_TIMEOUT),
         )
         try:
             payload = response.json()

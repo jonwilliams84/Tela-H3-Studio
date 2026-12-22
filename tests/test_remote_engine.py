@@ -18,6 +18,7 @@ import unittest
 
 from studio.services.remote_engine import (
     DENIED_OPTIONS,
+    IMAGE_REQUEST_TIMEOUT,
     RemoteEngineClient,
     RemoteEngineError,
     UnsupportedRemoteCommand,
@@ -361,6 +362,22 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(RemoteEngineError) as ctx:
             client.wait_video(job_id, poll_interval=0.05)
         self.assertIn("OOM", str(ctx.exception))
+
+    def test_image_request_uses_its_own_long_timeout(self):
+        # /v1/images/generations only answers when the still is finished, so the 30 s
+        # default read timeout killed a healthy 2 MP render over the remote engine.
+        client = RemoteEngineClient(self.fake.url)
+        seen: dict[str, float] = {}
+
+        def fake_request(method: str, path: str, **kwargs: object) -> None:
+            raw = kwargs.get("timeout")
+            seen["timeout"] = float(raw) if isinstance(raw, (int, float)) else 0.0
+            raise RemoteEngineError("stop here")
+
+        client._request = fake_request  # type: ignore[method-assign]
+        with self.assertRaises(RemoteEngineError):
+            client.generate_image({"prompt": "x"})
+        self.assertGreaterEqual(seen["timeout"], IMAGE_REQUEST_TIMEOUT)
 
 
 class RunRemoteRenderTests(unittest.TestCase):
