@@ -100,6 +100,14 @@ a server-pinned setting and does not send it. The `models_dir` gates in the web 
 enqueue without a configured folder; `remote_active()` lets a remote-mode Studio through,
 because `GET /v1/models` supplies the checkpoints.
 
+## External audio
+
+`--audio <path>` cannot go in the HTTP `audio` field: the engine takes only `forced`,
+`generate` or `none` there (anything else is answered `400 ... must be one of forced generate
+none`). An external soundtrack is therefore sent as the first entry of the `audios` media
+array (inlined to a data URI, as everything else) with `"audio": "forced"`, which is what the
+CLI does internally.
+
 ## Not covered yet
 
 - Large video references: everything rides inside the JSON body, so a multi-hundred-megabyte

@@ -270,6 +270,27 @@ class ParseCommandTests(unittest.TestCase):
         for key in ("quant", "vram-budget", "spill-dir", "preset", "image-vae", "cuda-graph"):
             self.assertIn(key, DENIED_OPTIONS)
 
+    def test_external_audio_becomes_the_audios_array_with_forced_mode(self):
+        with TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            (cwd / "prompt.txt").write_text("hi", encoding="utf-8")
+            song = cwd / "song.wav"
+            song.write_bytes(b"RIFFfake")
+            cmd = list(VIDEO_CMD)
+            cmd[cmd.index("generate")] = str(song)  # --audio <path>
+            req = parse_render_command(cmd, cwd)
+            body = req.body()
+            self.assertEqual(body["audio"], "forced")
+            self.assertEqual(body["audios"], [str(song)])
+            # and the file itself is inlined for the wire
+            from studio.services.remote_engine import inline_media
+
+            wire = inline_media(body, cwd)
+            self.assertTrue(wire["audios"][0].startswith("data:audio/wav;base64,"))
+            mode = parse_render_command(list(VIDEO_CMD), cwd).body()
+            self.assertEqual(mode["audio"], "generate")
+            self.assertNotIn("audios", mode)
+
     def test_still_is_an_image_request(self):
         with TemporaryDirectory() as tmp:
             cwd = Path(tmp)
@@ -434,11 +455,15 @@ class RunRemoteRenderTests(unittest.TestCase):
             cwd = Path(tmp)
             img = cwd / "ref.png"
             img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            song = cwd / "song.wav"
+            song.write_bytes(b"RIFFfake")
+            audio = str(song)
             payload = {
                 "prompt": "hi",
                 "refs": [f"{img}:w0-1", "data:image/png;base64,QUJD", f"{cwd}/nope.png"],
                 "images": [{"data": str(img), "size": "736x1312"}],
                 "first_frame": str(img),
+                "audio": audio,
             }
             out = inline_media(payload, cwd)
         self.assertTrue(out["refs"][0].startswith("data:image/png;base64,"))
@@ -449,6 +474,9 @@ class RunRemoteRenderTests(unittest.TestCase):
         self.assertEqual(out["images"][0]["size"], "736x1312")
         self.assertTrue(out["first_frame"].startswith("data:image/png;base64,"))
         self.assertEqual(out["prompt"], "hi")
+        self.assertTrue(out["audio"].startswith("data:audio/wav;base64,"))
+        # a mode word is not a path and must pass through untouched
+        self.assertEqual(inline_media({"audio": "generate"}, None)["audio"], "generate")
 
     def test_image_job_writes_the_decoded_still(self):
         with TemporaryDirectory() as tmp:

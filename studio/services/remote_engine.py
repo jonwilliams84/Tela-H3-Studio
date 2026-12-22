@@ -99,7 +99,8 @@ VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".mkv", ".webm", ".avi"})
 
 #: Fields whose values are media: local paths in these must be inlined for a remote engine.
 MEDIA_ARRAY_FIELDS = ("refs", "images", "videos", "audios")
-MEDIA_SCALAR_FIELDS = ("image", "mask", "first_frame", "last_frame", "audio_file", "video")
+#: NB "audio" carries a mode word (generate/forced/none) or a path; only existing files are inlined.
+MEDIA_SCALAR_FIELDS = ("image", "mask", "first_frame", "last_frame", "audio_file", "video", "audio")
 
 _MIME_BY_SUFFIX = {
     ".png": "image/png",
@@ -270,6 +271,17 @@ def parse_render_command(cmd: list[str], cwd: Path | None = None) -> RemoteReque
                 width = value or ""
             else:
                 height = value or ""
+            continue
+        if name == "audio":
+            # HTTP splits this in two: "audio" is the mode word only (the engine rejects
+            # anything else: "must be one of forced generate none"), and an external
+            # soundtrack rides in the "audios" media array with the mode set to forced.
+            raw = (value or "").strip()
+            if raw.lower() in ("forced", "generate", "none") or raw.lower().startswith("forced:"):
+                payload["audio"] = raw
+            elif raw:
+                payload.setdefault("audios", []).append(raw)
+                payload["audio"] = "forced"
             continue
         if name in VIDEO_SCALAR_FIELDS:
             field_name, cast = VIDEO_SCALAR_FIELDS[name]
