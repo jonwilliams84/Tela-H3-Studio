@@ -1196,7 +1196,7 @@ def _build_upscaler_cli_spec(
             fix_label="关闭超分" if not is_standalone else "",
             fix_patch={"upscaler": "off"} if not is_standalone else None,
         )
-    elif caps.get("upscaler") and not matched_vae_entry and not vae_nested:
+    elif caps.get("upscaler") and not matched_vae_entry and not vae_nested and not (scan or {}).get("remote"):
         vae_label = "RelayVSR ×4 Flash VAE" if want_relay_x4 else ("RelayVSR ×2 Flash VAE" if is_relay else "SeedVR2 3D EMA VAE")
         _add_conflict(
             conflicts,

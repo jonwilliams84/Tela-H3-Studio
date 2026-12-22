@@ -135,6 +135,50 @@ def resolve_model_cli_spec(name_or_rel: str, records: list[dict[str, Any]]) -> s
     return raw
 
 
+_REMOTE_SCAN_TTL = 6.0
+_REMOTE_SCAN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def scan_remote_models(base_url: str, api_key: str = "", *, timeout: float = 10.0) -> dict[str, Any]:
+    """Model scan served from ``GET /v1/models`` on a remote ``tela serve``.
+
+    Cached for a few seconds because Studio calls the scanner several times per request.
+    """
+    import time as _time
+    from studio.services.remote_engine import (
+        RemoteEngineClient,
+        RemoteEngineError,
+        build_remote_scan,
+    )
+    key = base_url
+    hit = _REMOTE_SCAN_CACHE.get(key)
+    if hit and (_time.monotonic() - hit[0]) < _REMOTE_SCAN_TTL:
+        return hit[1]
+    client = RemoteEngineClient(base_url, api_key, timeout=timeout)
+    models_payload: dict[str, Any] | None = None
+    health: dict[str, Any] | None = None
+    error = ""
+    try:
+        models_payload = client.models()
+        health = client.health()
+    except RemoteEngineError as exc:
+        error = str(exc)
+    scan = build_remote_scan(models_payload, health, base_url=base_url, error=error)
+    _REMOTE_SCAN_CACHE[key] = (_time.monotonic(), scan)
+    return scan
+
+
+def _remote_scan_target() -> tuple[str, str, float] | None:
+    try:
+        from studio.services.remote_engine import current_target
+    except ImportError:
+        return None
+    try:
+        return current_target()
+    except Exception:
+        return None
+
+
 def scan_models_directory(
     models_dir: Path | None,
     gpu_cc: int = 0,
@@ -143,6 +187,10 @@ def scan_models_directory(
     tela_version: str = "",
 ) -> dict[str, Any]:
     """Scans primary + read-only fallback roots recursively for valid H3 checkpoints, LoRAs, RefMods, Text Encoders, and VAEs."""
+    remote = _remote_scan_target()
+    if remote is not None:
+        base_url, api_key, _ = remote
+        return scan_remote_models(base_url, api_key)
     ampere_nvfp4_ok = _tela_supports_ampere_nvfp4(tela_version)
     parsed_ver = _parse_ver_tuple(tela_version)
     unpruned_ok = parsed_ver is not None and parsed_ver >= (0, 5, 21)

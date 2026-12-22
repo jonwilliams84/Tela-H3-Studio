@@ -38,6 +38,10 @@ _GPU_LIST_CACHE: dict[str, Any] = {"ts": 0.0, "cuda_vis": None, "gpus": None}
 _DOCTOR_CACHE_LOCK = threading.Lock()
 _DOCTOR_CACHE: dict[str, Any] = {"ts": 0.0, "models_dir": "", "device": -1, "data": None}
 
+# Remote engine doctor (/health + /v1/models), cached briefly per URL+device.
+_REMOTE_DOCTOR_TTL = 6.0
+_REMOTE_DOCTOR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
 _CLI_CAPS_CACHE_LOCK = threading.Lock()
 _CLI_CAPS_CACHE: dict[str, Any] = {"sig": None, "caps": None}
 
@@ -1259,6 +1263,70 @@ def compute_tela_capabilities(ver: str, *, probe_cli: bool = False) -> dict[str,
     }
 
 
+def _remote_doctor_target() -> tuple[str, str, float] | None:
+    """``(base_url, api_key, timeout)`` when the doctor should ask a remote engine."""
+    try:
+        from studio.services.remote_engine import current_target
+    except ImportError:
+        return None
+    try:
+        return current_target()
+    except Exception:
+        return None
+
+
+def probe_remote_doctor(
+    base_url: str,
+    api_key: str = "",
+    *,
+    models_dir: str = "",
+    device: int = 0,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Hardware/model document for a remote ``tela serve``, from ``/health`` and ``/v1/models``."""
+    import time as _time
+    from studio.services.remote_engine import (
+        RemoteEngineClient,
+        RemoteEngineError,
+        build_remote_doctor,
+    )
+    cache_key = f"{base_url}|{device}"
+    hit = _REMOTE_DOCTOR_CACHE.get(cache_key)
+    if hit and (_time.monotonic() - hit[0]) < _REMOTE_DOCTOR_TTL:
+        return dict(hit[1])
+    client = RemoteEngineClient(base_url, api_key, timeout=timeout)
+    mem_fn = app_attr("get_host_memory_info", get_host_memory_info)
+    try:
+        host_mem = mem_fn()
+    except Exception:
+        host_mem = {}
+    health: dict[str, Any] = {}
+    models_payload: dict[str, Any] | None = None
+    error = ""
+    try:
+        health = client.health()
+        models_payload = client.models()
+    except RemoteEngineError as exc:
+        error = str(exc)
+    caps_fn = app_attr("compute_tela_capabilities", compute_tela_capabilities)
+    doc = build_remote_doctor(
+        health,
+        models_payload,
+        base_url=base_url,
+        device=max(0, int(device or 0)),
+        models_dir=models_dir,
+        host_mem=host_mem,
+        caps=caps_fn(str(health.get("version") or ""), probe_cli=False),
+    )
+    if error:
+        doc["remote_error"] = error
+        doc["remote_ready"] = False
+        doc["tela_exists"] = False
+        doc["gpu_name"] = str(health.get("gpu") or "remote engine unreachable")
+    _REMOTE_DOCTOR_CACHE[cache_key] = (_time.monotonic(), dict(doc))
+    return doc
+
+
 def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str, Any]:
     """Runs `tela doctor --json --device N` for the selected GPU and merges real Windows physical + commit memory stats."""
     os_mod = app_attr("os", os)
@@ -1267,6 +1335,19 @@ def run_tela_doctor(models_dir: str = "", device: int | None = None) -> dict[str
     read_text_fn = app_attr("_read_text_utf8_or_gbk", _read_text_utf8_or_gbk)
     doc_lock = app_attr("_DOCTOR_CACHE_LOCK", _DOCTOR_CACHE_LOCK)
     doc_cache = app_attr("_DOCTOR_CACHE", _DOCTOR_CACHE)
+
+    remote_doc_target = _remote_doctor_target()
+    if remote_doc_target is not None:
+        remote_url, remote_key, _ = remote_doc_target
+        info = app_attr("probe_remote_doctor", probe_remote_doctor)(
+            remote_url, remote_key, models_dir=models_dir, device=int(device or 0)
+        )
+        with doc_lock:
+            doc_cache["ts"] = time.monotonic()
+            doc_cache["models_dir"] = models_dir
+            doc_cache["device"] = int(info.get("gpu_device") or 0)
+            doc_cache["data"] = dict(info)
+        return info
 
     mem = app_attr("get_host_memory_info", get_host_memory_info)()
     gpus = app_attr("enumerate_nvidia_gpus", enumerate_nvidia_gpus)()

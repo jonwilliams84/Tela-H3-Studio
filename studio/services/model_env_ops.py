@@ -1664,6 +1664,28 @@ def save_settings_service(req: SettingsReq) -> dict[str, Any]:
             except OSError as exc:
                 raise HTTPException(status_code=400, detail=f"无法创建内存溢出目录 {sp}：{exc}") from exc
         cfg["spill_dir"] = sdir
+    # Remote engine settings (tela serve over HTTP)
+    if req.engine_mode is not None:
+        raw_em = str(req.engine_mode or "").strip().lower()
+        if raw_em not in ("local", "remote"):
+            raise HTTPException(status_code=400, detail="无效的引擎模式 (engine_mode)")
+        cfg["engine_mode"] = raw_em
+    if req.engine_url is not None:
+        raw_url = str(req.engine_url or "").strip().rstrip("/")
+        if raw_url and "://" not in raw_url:
+            raw_url = f"http://{raw_url}"
+        cfg["engine_url"] = raw_url
+    if req.engine_api_key is not None and str(req.engine_api_key).strip():
+        cfg["engine_api_key"] = str(req.engine_api_key).strip()
+    if getattr(req, "clear_engine_key", False):
+        cfg["engine_api_key"] = ""
+    if req.engine_remote_timeout is not None:
+        cfg["engine_remote_timeout"] = max(0, int(req.engine_remote_timeout))
+    if cfg.get("engine_mode") == "remote" and not str(cfg.get("engine_url") or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="远程引擎模式需要填写引擎地址 (engine_url)，例如 http://10.32.101.50:8765",
+        )
     if req.text_quant is not None:
         cfg["text_quant"] = _normalize_text_quant(req.text_quant)
         cfg["text_int4"] = cfg["text_quant"] == "int4"

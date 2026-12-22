@@ -1955,7 +1955,10 @@ def rerun_history_task(task_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="该历史记录缺少可重跑参数")
     cfg = app_attr("load_config", load_config)()
     if not cfg.get("models_dir"):
-        raise HTTPException(status_code=400, detail="请先配置模型目录")
+        from studio.services.remote_engine import remote_active
+
+        if not remote_active():
+            raise HTTPException(status_code=400, detail="请先配置模型目录")
     doc = app_attr("_get_doc_for_enqueue", _get_doc_for_enqueue)(cfg)
     req_obj: Any = spec.request_model(**{k: v for k, v in raw_params.items() if k in spec.request_model.model_fields})
     return app_attr("_enqueue_render_batch", _enqueue_render_batch)(kind, req_obj, cfg, doc, source="webui")
