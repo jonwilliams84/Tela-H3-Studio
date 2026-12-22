@@ -12,16 +12,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class LocalizationTests(unittest.TestCase):
     def test_native_dialog_locale_and_fallback(self):
-        for value in ('en', 'en-US,en;q=0.9', 'EN-gb'):
+        # English-only build: request_language pins every caller to English, whatever it sends.
+        for value in ('en', 'en-US,en;q=0.9', 'EN-gb', 'zh-TW', 'zh-Hant', 'zh-Hant-HK,zh-TW;q=0.9',
+                      'ZH_HANT', '', 'zh-CN', 'de', '../../invalid'):
             self.assertEqual(request_language(value), 'en')
-        for value in ('zh-TW', 'zh-Hant', 'zh-Hant-HK,zh-TW;q=0.9', 'ZH_HANT'):
-            self.assertEqual(request_language(value), 'zh-TW')
-        for value in ('', 'zh-CN', 'de', '../../invalid'):
-            self.assertEqual(request_language(value), 'zh-CN')
+        # The dictionaries stay shipped so the translations remain assertable and parity-checked.
         self.assertEqual(message('请选择文件夹', 'en'), 'Choose a folder')
         self.assertEqual(message('请选择文件夹', 'zh-TW'), '請選擇資料夾')
-        self.assertEqual(message('请选择文件夹'), '请选择文件夹')
-        self.assertEqual(message('action.close', 'invalid'), '关闭')
+        self.assertEqual(message('请选择文件夹'), 'Choose a folder')
+        self.assertEqual(message('action.close', 'invalid'), 'Close')
 
     def test_locale_key_parity_across_all_dictionaries(self):
         cn = json.loads((ROOT / 'studio/static/locales/zh-CN.json').read_text(encoding='utf-8'))
@@ -44,11 +43,12 @@ class LocalizationTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         from studio.app import api_pick_folder
-        for locale, title in (('en', 'Choose a folder'), ('zh-TW', '請選擇資料夾'), ('zh-CN', '请选择文件夹')):
+        # English-only build: the native dialog is English whatever accept-language the client sends.
+        for locale in ('en', 'zh-TW', 'zh-CN'):
             with patch('studio.app.subprocess.run', return_value=SimpleNamespace(stdout='')) as run:
                 with patch('studio.app.os.name', 'nt'):
                     api_pick_folder(SimpleNamespace(headers={'accept-language': locale}))
-                self.assertIn(title, run.call_args.args[0][-1])
+                self.assertIn('Choose a folder', run.call_args.args[0][-1])
 
 
 if __name__ == '__main__':
