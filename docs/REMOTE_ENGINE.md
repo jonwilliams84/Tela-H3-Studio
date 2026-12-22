@@ -83,11 +83,27 @@ With `engine_mode = remote` the readiness path stops looking at this machine:
   `_plan_readiness` replaces the local "engine not found / CUDA missing" reasons with
   "cannot reach the remote engine" or "remote engine not ready yet".
 
+## Local media
+
+A `tela serve` started without `--allow-local-paths` (the normal case, and the only sensible
+one across machines) will not read Studio's paths. So `inline_media()` rewrites every media
+reference in the outgoing body (`refs`, `images`, `videos`, `audios`, `first_frame`,
+`last_frame`, `image`, `mask`, `video`) into a `data:` URI before the POST. Ref scope suffixes
+such as `:0.92mp` are dropped because a data URI already contains colons and the engine's own
+default for an image ref (`:match`) is what Studio was asking for. Values that are already
+URIs, or paths that do not exist, pass through untouched. The whole job is capped at
+`MAX_INLINE_BYTES` (180 MiB) to stay inside the server's default `--max-body-mb 256`.
+
+Verified live against 0.5.25: `"preview"` is refused per request (`option 'preview' is not
+allowed over HTTP`) even though the docs list it as a top-level field, so Studio reports it as
+a server-pinned setting and does not send it. The `models_dir` gates in the web UI refuse to
+enqueue without a configured folder; `remote_active()` lets a remote-mode Studio through,
+because `GET /v1/models` supplies the checkpoints.
+
 ## Not covered yet
 
-- Media must reach the server somehow: `--allow-local-paths` with a shared mount,
-  multipart upload, or `data:` URIs. Nothing uploads for you yet, and the server's body cap
-  defaults to 256 MiB.
+- Large video references: everything rides inside the JSON body, so a multi-hundred-megabyte
+  clip needs multipart upload or a shared mount with `--allow-local-paths`. Still to do.
 - `--from` (resume from latent/json/mp4) and the live preview frames (`/v1/videos/{id}/preview`)
   are not wired up; progress is polled, not streamed over SSE.
 - Server-pinned controls are dropped and logged, not yet shown read-only in the UI.

@@ -45,7 +45,7 @@ DEFAULT_POLL_INTERVAL = 0.5
 DENIED_OPTIONS = frozenset({
     "quant", "reset", "preset", "models", "text-encoder", "tokenizer", "act-scales",
     "hessians", "capture-hessians", "format", "hadamard", "device", "encode-cache",
-    "preload-codecs", "strict-fastpath", "one-shot", "decode", "vram-budget", "ram-budget",
+    "preload-codecs", "preview", "strict-fastpath", "one-shot", "decode", "vram-budget", "ram-budget",
     "spill-dir", "gpu-limit", "preview", "residency", "cuda-graph", "vae", "video-vae",
     "video-vae-decode", "image-vae", "audio-vae", "dwd-adapter", "plato-key", "prompt-refs",
     "stop-after-step", "stop-preview", "save-request", "av-lambda", "keep-int8-blocks",
@@ -95,6 +95,34 @@ IMAGE_FIELDS = frozenset({
 
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
 VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".mkv", ".webm", ".avi"})
+
+
+#: Fields whose values are media: local paths in these must be inlined for a remote engine.
+MEDIA_ARRAY_FIELDS = ("refs", "images", "videos", "audios")
+MEDIA_SCALAR_FIELDS = ("image", "mask", "first_frame", "last_frame", "audio_file", "video")
+
+_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".avi": "video/x-msvideo",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+}
+
+#: Keep the JSON body under the server's default --max-body-mb (256) with room to spare.
+MAX_INLINE_BYTES = 180 * 1024 * 1024
 
 
 class RemoteEngineError(RuntimeError):
@@ -249,7 +277,9 @@ def parse_render_command(cmd: list[str], cwd: Path | None = None) -> RemoteReque
             if field_name == "frames" and isinstance(coerced, int):
                 frames = coerced
             if field_name == "preview":
-                payload["preview"] = _normalize_preview(value or "")
+                # 0.5.25 answers 400 "option 'preview' is not allowed over HTTP" for any
+                # per-request value, so previews stay a server concern.
+                request.dropped["preview"] = value or ""
             else:
                 payload[field_name] = coerced
             continue
@@ -556,6 +586,18 @@ def current_target() -> tuple[str, str, float] | None:
     return remote_target(cfg if isinstance(cfg, dict) else {})
 
 
+def remote_active() -> bool:
+    """True when Studio is driving a remote engine, which supplies the model list itself.
+
+    Gates that demand a local ``models_dir`` do not apply in that mode: there is nothing to
+    scan on disk because ``GET /v1/models`` answers, and checkpoints resolve by server id.
+    """
+    try:
+        return current_target() is not None
+    except Exception:
+        return False
+
+
 _ROLE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("viggle", "remake"), "remake_swap"),
     (("ref2va", "singularity", "omniref", "fasth3"), "ref2va"),
@@ -803,6 +845,75 @@ def build_remote_doctor(
     }
 
 
+def _split_media_ref(value: str, cwd: Path | None) -> Path | None:
+    """Resolve a Studio media ref (``path`` or ``path:<size>``/``path:w0-1``) to a local file.
+
+    Any ``:size``/``:w<spec>`` suffix is dropped on the way through: a ``data:`` URI already
+    contains colons, so re-attaching the engine's ref grammar to one is ambiguous over HTTP,
+    and the engine's own default for an image ref (``:match``) is what Studio was asking for.
+    """
+    for cand in (value, value.rsplit(":", 1)[0] if ":" in value else value):
+        path = Path(cand)
+        if not path.is_absolute() and cwd is not None:
+            path = Path(cwd) / path
+        if path.is_file():
+            return path
+    return None
+
+
+def _data_uri(path: Path) -> str:
+    mime = _MIME_BY_SUFFIX.get(path.suffix.lower(), "application/octet-stream")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise RemoteEngineError(f"cannot read media for the remote engine: {path} ({exc})") from exc
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
+def inline_media(payload: dict[str, Any], cwd: Path | None = None) -> dict[str, Any]:
+    """Replace local media paths with ``data:`` URIs so a remote engine can read them.
+
+    A ``tela serve`` is usually started without ``--allow-local-paths`` (and would see the
+    wrong filesystem anyway), so every image/video/audio reference Studio produced from its
+    own argv is inlined here. Values that are already URIs, base64 blobs or http URLs are
+    left alone, as are non-existent paths (the engine's own error is more useful than ours).
+    """
+    total = 0
+
+    def convert(value: Any) -> Any:
+        nonlocal total
+        if isinstance(value, dict):
+            if isinstance(value.get("data"), str):
+                out = dict(value)
+                out["data"] = convert(value["data"])
+                return out
+            return value
+        if not isinstance(value, str) or not value:
+            return value
+        if value.startswith(("data:", "http://", "https://")):
+            return value
+        path = _split_media_ref(value, cwd)
+        if path is None:
+            return value
+        total += path.stat().st_size
+        if total > MAX_INLINE_BYTES:
+            raise RemoteEngineError(
+                f"media for this job exceeds {MAX_INLINE_BYTES // (1024 * 1024)} MiB when base64 "
+                "inlined; raise --max-body-mb on tela serve and MAX_INLINE_BYTES, or share a "
+                f"filesystem and start the server with --allow-local-paths ({path.name})"
+            )
+        return _data_uri(path)
+
+    out = dict(payload)
+    for key in MEDIA_ARRAY_FIELDS:
+        if isinstance(out.get(key), list):
+            out[key] = [convert(item) for item in out[key]]
+    for key in MEDIA_SCALAR_FIELDS:
+        if out.get(key):
+            out[key] = convert(out[key])
+    return out
+
+
 def run_remote_render(
     cmd: list[str],
     *,
@@ -827,6 +938,9 @@ def run_remote_render(
         pairs = ", ".join(f"{k}={v or 'on'}" for k, v in request.dropped.items())
         log(f"Remote mode: server-pinned settings ignored for this job: {pairs}")
     engine = client or RemoteEngineClient(base_url, api_key)
+    # The server may be on another filesystem (or started without --allow-local-paths), so the
+    # media Studio referenced by path travels as data: URIs.
+    request.payload = inline_media(request.payload, cwd)
     dest = Path(request.out_path)
     if not dest.is_absolute() and cwd is not None:
         dest = Path(cwd) / dest

@@ -56,7 +56,10 @@ def _submit_webui_generation(kind: str, req: Any, *, prompt_to_record: str | Non
     app_attr("enforce_task_integrity_or_raise", enforce_task_integrity_or_raise)("task")
     cfg = app_attr("load_config", load_config)()
     if not cfg.get("models_dir"):
-        raise HTTPException(status_code=400, detail="请先配置模型目录")
+        from studio.services.remote_engine import remote_active
+
+        if not remote_active():
+            raise HTTPException(status_code=400, detail="请先配置模型目录")
     if prompt_to_record is not None:
         app_attr("record_session_prompt", record_session_prompt)(kind, prompt_to_record)
     doc = app_attr("_get_doc_for_enqueue", _get_doc_for_enqueue)(cfg)

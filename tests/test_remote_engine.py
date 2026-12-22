@@ -246,7 +246,8 @@ class ParseCommandTests(unittest.TestCase):
         self.assertEqual(body["cfg"], 1.0)
         self.assertEqual(body["audio"], "generate")
         self.assertEqual(body["pix_fmt"], "yuv420p")
-        self.assertEqual(body["preview"], "linear")
+        self.assertNotIn("preview", body)  # refused over HTTP by 0.5.25
+        self.assertEqual(req.dropped.get("preview"), "linear")
         self.assertEqual(req.out_path, "outputs/videos/preview.mp4")
 
     def test_server_pinned_flags_are_reported_not_sent(self):
@@ -257,7 +258,7 @@ class ParseCommandTests(unittest.TestCase):
         for flag in ("quant", "cuda-graph", "vram-budget", "qkv-chunk", "device", "models"):
             self.assertNotIn(flag, req.payload.get("options", []))
         self.assertEqual(
-            set(req.dropped), {"quant", "cuda-graph", "vram-budget", "qkv-chunk"}
+            set(req.dropped), {"quant", "cuda-graph", "vram-budget", "qkv-chunk", "preview"}
         )
         # nothing denied leaked into the request body
         merged = json.dumps(req.body())
@@ -295,7 +296,7 @@ class ParseCommandTests(unittest.TestCase):
         req = parse_render_command(UPSCALE_CMD, Path("."))
         body = req.body()
         self.assertEqual(body["videos"], ["clip.mp4"])
-        self.assertEqual(body["preview"], "linear")
+        self.assertNotIn("preview", body)
         self.assertIn("upscaler=relayvsr", body["options"])
 
     def test_non_render_commands_are_refused(self):
@@ -410,6 +411,44 @@ class RunRemoteRenderTests(unittest.TestCase):
                 )
         self.assertEqual(self.fake.deleted, ["/v1/videos/vid_1"])
         self.assertFalse((Path(tmp) / "out.mp4").exists())
+
+    def test_local_media_travels_as_data_uris(self):
+        with TemporaryDirectory() as tmp:
+            cwd = self._write_prompt(tmp)
+            ref = cwd / "jon.jpg"
+            ref.write_bytes(b"\xff\xd8\xff\xe0jpeg-bytes")
+            cmd = list(VIDEO_CMD) + ["--ref", str(ref)]
+            cmd[cmd.index("-o") + 1] = str(cwd / "out.mp4")
+            rc = run_remote_render(cmd, base_url=self.fake.url, cwd=cwd, poll_interval=0.05)
+            self.assertEqual(rc, 0)
+        sent = self.fake.submitted[0]["refs"][0]
+        self.assertTrue(sent.startswith("data:image/jpeg;base64,"))
+        import base64 as _b64
+
+        self.assertEqual(_b64.b64decode(sent.split(",", 1)[1]), b"\xff\xd8\xff\xe0jpeg-bytes")
+
+    def test_inline_media_keeps_suffixes_uris_and_missing_paths(self):
+        from studio.services.remote_engine import inline_media
+
+        with TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            img = cwd / "ref.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            payload = {
+                "prompt": "hi",
+                "refs": [f"{img}:w0-1", "data:image/png;base64,QUJD", f"{cwd}/nope.png"],
+                "images": [{"data": str(img), "size": "736x1312"}],
+                "first_frame": str(img),
+            }
+            out = inline_media(payload, cwd)
+        self.assertTrue(out["refs"][0].startswith("data:image/png;base64,"))
+        self.assertNotIn(":w0-1", out["refs"][0])  # the ref scope suffix is dropped
+        self.assertEqual(out["refs"][1], "data:image/png;base64,QUJD")
+        self.assertEqual(out["refs"][2], f"{cwd}/nope.png")
+        self.assertTrue(out["images"][0]["data"].startswith("data:image/png;base64,"))
+        self.assertEqual(out["images"][0]["size"], "736x1312")
+        self.assertTrue(out["first_frame"].startswith("data:image/png;base64,"))
+        self.assertEqual(out["prompt"], "hi")
 
     def test_image_job_writes_the_decoded_still(self):
         with TemporaryDirectory() as tmp:
