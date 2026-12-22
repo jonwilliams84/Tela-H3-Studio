@@ -7050,5 +7050,11 @@
   "无效的引擎模式": "Invalid engine mode (engine_mode)",
   "远程引擎模式需要填写引擎地址": "Remote engine mode needs the engine address (engine_url)",
   "无法连接远程引擎": "Cannot reach the remote engine",
-  "远程引擎尚未就绪": "The remote engine is not ready yet"
+  "远程引擎尚未就绪": "The remote engine is not ready yet",
+  "之前生成的换人作品（点击任意一张放大观看）": "Previously generated swap works (click any to zoom)",
+  "之前生成的视频作品（点击任意一张放大观看）": "Previously generated video works (click any to zoom)",
+  "之前生成的生图作品（点击任意一张放大观看）": "Previously generated image works (click any to zoom)",
+  "之前生成的超分作品（点击任意一张放大观看）": "Previously generated upscale works (click any to zoom)",
+  "之前生成的作品（点击任意一张放大观看）": "Previously generated works (click any to zoom)",
+  "最近超分（点击回看 / 复用参数）": "Recent Upscales (click to review / reuse parameters)"
 }
